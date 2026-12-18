@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 class TriageStartResponse(BaseModel):
     session_id: str
+    session_token: str | None = None
     reply: str
     stage: str
 
@@ -12,6 +13,7 @@ class TriageStartResponse(BaseModel):
 class TriageMessageRequest(BaseModel):
     session_id: str
     message: str
+    session_token: str | None = None
 
 
 class TriageMessageResponse(BaseModel):
@@ -22,6 +24,7 @@ class TriageMessageResponse(BaseModel):
 
 class TriageEndRequest(BaseModel):
     session_id: str
+    session_token: str | None = None
 
 
 class TriageEndResponse(BaseModel):

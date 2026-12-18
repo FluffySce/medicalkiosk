@@ -7,7 +7,7 @@ DEFAULT_DEPARTMENT = "General Medicine"
 SIMILARITY_THRESHOLD = 0.6  # cosine distance — tune once you see real matches; lower = stricter
 
 
-def map_symptom_to_department(db: Session, symptom: str, body_part: str = ""):
+def map_symptom_to_department(db: Session, symptom: str, body_part: str = "", hospital_id: int | None = None):
     """Returns (department, icd_code). icd_code is None if nothing matched closely enough."""
     query_text = f"{symptom} {body_part}".strip()
     if not query_text:
@@ -20,8 +20,11 @@ def map_symptom_to_department(db: Session, symptom: str, body_part: str = ""):
         return DEFAULT_DEPARTMENT, None
 
     embedding = get_embedding(query_text)
+    query = db.query(ICDCodes, ICDCodes.embedding.cosine_distance(embedding).label("distance"))
+    if hospital_id is not None:
+        query = query.filter(ICDCodes.hospital_id == hospital_id)
     result = (
-        db.query(ICDCodes, ICDCodes.embedding.cosine_distance(embedding).label("distance"))
+        query
         .order_by("distance")
         .first()
     )

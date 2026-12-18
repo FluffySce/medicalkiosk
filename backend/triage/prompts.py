@@ -1,37 +1,7 @@
 import json
-import os
-import time
-from pathlib import Path
 
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-
-BASE_DIR = Path(__file__).resolve().parents[1]
-for dotenv_path in (Path.cwd() / ".env", BASE_DIR / ".env", BASE_DIR.parent / ".env"):
-    load_dotenv(dotenv_path=dotenv_path)
-
-
-API_KEY = os.getenv("GEMINI_API_KEY")
-LLM_TIMEOUT_MS = max(10_000, int(os.getenv("TRIAGE_LLM_TIMEOUT_MS", "10000")))
-LLM_RETRY_COOLDOWN_SECONDS = 60
-_llm_retry_after = 0.0
-client = None
-
-
-def get_client():
-    global client
-    if client is None:
-        if not API_KEY:
-            raise RuntimeError("GEMINI_API_KEY not set in environment variables.")
-        client = genai.Client(
-            api_key=API_KEY,
-            http_options=types.HttpOptions(
-                timeout=LLM_TIMEOUT_MS,
-                retry_options=types.HttpRetryOptions(attempts=1),
-            ),
-        )
-    return client
+from llm.errors import LLMError
+from llm.router import complete_structured, complete_text
 
 
 EXTRACTION_SYSTEM_PROMPT = """You are a medical intake assistant. You do not diagnose.
@@ -121,45 +91,29 @@ TURN_ANALYSIS_SCHEMA = {
 }
 
 
-def _call_gemini(
+def _call_llm(
     user_prompt: str,
     system_prompt: str,
     *,
     max_output_tokens: int,
     response_schema: dict | None = None,
 ) -> str:
-    global _llm_retry_after
-    if time.monotonic() < _llm_retry_after:
-        raise RuntimeError("Gemini is temporarily unavailable; using the local fallback.")
-
-    config_kwargs = {
-        "system_instruction": system_prompt,
-        "max_output_tokens": max_output_tokens,
-        "temperature": 0,
-        "thinking_config": types.ThinkingConfig(thinking_level="minimal"),
-    }
-
     if response_schema is not None:
-        config_kwargs["response_mime_type"] = "application/json"
-        config_kwargs["response_schema"] = response_schema
-
-    try:
-        response = get_client().models.generate_content(
-            model="gemini-3.5-flash",
-            contents=user_prompt,
-            config=types.GenerateContentConfig(**config_kwargs),
+        return json.dumps(
+            complete_structured(
+                purpose="triage_extraction",
+                system_prompt=system_prompt,
+                user_content=user_prompt,
+                response_schema=response_schema,
+                max_output_tokens=max_output_tokens,
+            )
         )
-    except Exception:
-        _llm_retry_after = time.monotonic() + LLM_RETRY_COOLDOWN_SECONDS
-        raise
-
-    if getattr(response, "text", None):
-        return response.text.strip()
-
-    try:
-        return response.candidates[0].content.parts[0].text.strip()
-    except (AttributeError, IndexError, TypeError) as exc:
-        raise RuntimeError(f"Unexpected Gemini response: {response}") from exc
+    return complete_text(
+        purpose="triage_response",
+        system_prompt=system_prompt,
+        user_content=user_prompt,
+        max_output_tokens=max_output_tokens,
+    )
 
 
 def extract_symptom_data(message: str) -> dict:
@@ -174,9 +128,7 @@ def extract_symptom_data(message: str) -> dict:
         )
         extracted = json.loads(text)
         return {**default_data, **extracted}
-    except json.JSONDecodeError as e:
-        print(f"WARNING: Failed to parse symptom JSON. Error: {e}")
-        print(f"Raw LLM response: {text if 'text' in locals() else 'unknown'}")
+    except (json.JSONDecodeError, LLMError):
         return default_data
 
 
@@ -209,9 +161,7 @@ def analyze_patient_turn(message: str, state_snapshot: dict) -> dict:
         )
         extracted = json.loads(text)
         return {**default_analysis, **extracted}
-    except json.JSONDecodeError as e:
-        print(f"WARNING: Failed to parse turn analysis JSON. Error: {e}")
-        print(f"Raw LLM response: {text if 'text' in locals() else 'unknown'}")
+    except (json.JSONDecodeError, LLMError):
         return default_analysis
 
 

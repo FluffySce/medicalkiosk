@@ -12,7 +12,10 @@ from triage.agent import (
     resolve_doctor_choice,
     understand_turn,
 )
+from triage.actions import ActionValidationError, validate_patient_update, validate_symptom_update
+from triage.events import append_event, record_state_changes
 from triage.prompts import extract_symptom_data, generate_ai_impression
+from triage.state import state_snapshot
 from triage.stages import TriageStage
 
 logger = logging.getLogger(__name__)
@@ -46,6 +49,7 @@ def ensure_triage_state(state: dict) -> dict:
     symptom_data.setdefault("red_flags", [])
 
     state.setdefault("messages", [])
+    state.setdefault("events", [])
     state.setdefault("doctor_options", [])
     state.setdefault("selected_doctor_id", None)
     state.setdefault("department", None)
@@ -103,13 +107,19 @@ def _apply_patient_updates(db: Session, state: dict, updates: dict) -> list[str]
     patient_data = state["patient_data"]
     current_patient_id = state.get("patient_id")
 
-    phone = normalize_phone(updates.get("phone"))
+    try:
+        validated = validate_patient_update(updates)
+    except ActionValidationError as exc:
+        logger.warning("Rejected patient update: %s", exc)
+        return changed
+
+    phone = validated.phone
     if phone and phone != normalize_phone(patient_data.get("phone")):
         patient_data["phone"] = phone
         state["pending_phone"] = phone
         changed.append("phone")
 
-        patient = get_patient_by_phone(db, phone)
+        patient = get_patient_by_phone(db, phone, hospital_id=state.get("hospital_id"))
         if patient:
             _set_patient_from_record(state, patient)
             patient_data = state["patient_data"]
@@ -118,18 +128,9 @@ def _apply_patient_updates(db: Session, state: dict, updates: dict) -> list[str]
             patient_data["is_existing"] = False
 
     for field in ("name", "age", "gender"):
-        value = updates.get(field)
+        value = getattr(validated, field)
         if value is None:
             continue
-        if field == "age":
-            try:
-                value = int(value)
-            except (TypeError, ValueError):
-                continue
-        if field == "gender":
-            value = str(value).strip().lower()
-        if field == "name":
-            value = str(value).strip()
         if not value:
             continue
 
@@ -149,6 +150,7 @@ def _apply_patient_updates(db: Session, state: dict, updates: dict) -> list[str]
             age=patient_data.get("age") if "age" in changed else None,
             gender=patient_data.get("gender") if "gender" in changed else None,
             phone=patient_data.get("phone") if "phone" in changed else None,
+            hospital_id=state.get("hospital_id"),
         )
         if updated_patient is not None:
             _set_patient_from_record(state, updated_patient)
@@ -160,15 +162,16 @@ def _apply_symptom_updates(state: dict, updates: dict) -> list[str]:
     changed = []
     symptom_data = state["symptom_data"]
 
+    try:
+        validated = validate_symptom_update(updates)
+    except ActionValidationError as exc:
+        logger.warning("Rejected symptom update: %s", exc)
+        return changed
+
     for field in REQUIRED_SYMPTOM_FIELDS:
-        value = updates.get(field)
+        value = getattr(validated, field)
         if value is None or value == "":
             continue
-        if field == "severity":
-            try:
-                value = int(value)
-            except (TypeError, ValueError):
-                continue
         if symptom_data.get(field) != value:
             symptom_data[field] = value
             changed.append(field)
@@ -207,6 +210,7 @@ def _maybe_create_patient(db: Session, state: dict) -> bool:
         age=int(patient_data["age"]),
         gender=patient_data["gender"],
         phone=patient_data["phone"],
+        hospital_id=state.get("hospital_id") or 1,
     )
     _set_patient_from_record(state, patient)
     state["patient_data"]["is_existing"] = False
@@ -217,12 +221,12 @@ def recommend_doctors(db: Session, state: dict):
     symptom = state["symptom_data"].get("symptom", "")
     body_part = state["symptom_data"].get("body_part", "")
 
-    department, icd_code = map_symptom_to_department(db, symptom, body_part)
+    department, icd_code = map_symptom_to_department(db, symptom, body_part, hospital_id=state.get("hospital_id"))
     state["department"] = department
     state["icd_code"] = icd_code
     state["ai_impression"] = build_triage_impression(state["symptom_data"])
 
-    doctors = get_available_doctors_by_department(db, department)
+    doctors = get_available_doctors_by_department(db, department, hospital_id=state.get("hospital_id"))
     if not doctors:
         state["stage"] = TriageStage.RECOMMENDING_DOCTOR.value
         state["doctor_options"] = []
@@ -276,6 +280,8 @@ def _select_doctor(state: dict, doctor: dict) -> TriageTurnResult:
 
 def process_turn(db: Session, state: dict, user_message: str) -> TriageTurnResult:
     ensure_triage_state(state)
+    before = state_snapshot(state)
+    append_event(state, "patient_message_received", message_length=len(user_message))
     analysis = understand_turn(user_message, state)
 
     _apply_patient_updates(db, state, analysis.get("patient_updates") or {})
@@ -296,53 +302,72 @@ def process_turn(db: Session, state: dict, user_message: str) -> TriageTurnResul
     doctor_choice = resolve_doctor_choice(analysis, user_message, state.get("doctor_options"))
 
     if analysis.get("needs_urgent_attention"):
+        append_event(state, "urgent_indicator_detected")
         state["stage"] = TriageStage.COLLECTING_SYMPTOMS.value
-        return TriageTurnResult(
+        result = TriageTurnResult(
             reply=(
                 "Some of what you described may need urgent attention. "
                 "Please ask the nearest staff member for immediate help. "
                 "I can continue the kiosk intake if you are safe to do so."
             )
         )
+        record_state_changes(state, before, state_snapshot(state))
+        return result
 
     if analysis.get("wants_doctor_change"):
         state["selected_doctor_id"] = None
         if doctor_choice:
-            return _select_doctor(state, doctor_choice)
+            result = _select_doctor(state, doctor_choice)
+            record_state_changes(state, before, state_snapshot(state))
+            return result
         if state.get("doctor_options"):
             state["stage"] = TriageStage.AWAITING_DOCTOR_CHOICE.value
-            return TriageTurnResult(
+            result = TriageTurnResult(
                 reply="Of course. Which doctor would you like instead?",
                 doctor_options=state["doctor_options"],
             )
+            record_state_changes(state, before, state_snapshot(state))
+            return result
         reply, doctor_options = recommend_doctors(db, state)
-        return TriageTurnResult(reply=reply, doctor_options=doctor_options)
+        result = TriageTurnResult(reply=reply, doctor_options=doctor_options)
+        record_state_changes(state, before, state_snapshot(state))
+        return result
 
     if doctor_choice and state.get("doctor_options"):
-        return _select_doctor(state, doctor_choice)
+        result = _select_doctor(state, doctor_choice)
+        record_state_changes(state, before, state_snapshot(state))
+        return result
 
     if analysis.get("wants_finalize") and state.get("selected_doctor_id") and state.get("patient_id"):
         state["stage"] = TriageStage.READY_TO_FINALIZE.value
-        return TriageTurnResult(reply="Done, I am issuing your token now.", finalize_requested=True)
+        result = TriageTurnResult(reply="Done, I am issuing your token now.", finalize_requested=True)
+        record_state_changes(state, before, state_snapshot(state))
+        return result
 
     if analysis.get("question"):
         answer = answer_question(analysis["question"], state)
         next_step = _next_step(db, state)
         if state.get("selected_doctor_id"):
-            return TriageTurnResult(
+            result = TriageTurnResult(
                 reply=f"{answer} Your doctor selection is still saved. Say confirm when you are ready for your token.",
                 doctor_options=next_step.doctor_options,
                 finalize_requested=next_step.finalize_requested,
             )
+            record_state_changes(state, before, state_snapshot(state))
+            return result
         if next_step.reply:
             answer = f"{answer} {next_step.reply}"
-        return TriageTurnResult(
+        result = TriageTurnResult(
             reply=answer,
             doctor_options=next_step.doctor_options,
             finalize_requested=next_step.finalize_requested,
         )
+        record_state_changes(state, before, state_snapshot(state))
+        return result
 
-    return _next_step(db, state)
+    result = _next_step(db, state)
+    record_state_changes(state, before, state_snapshot(state))
+    return result
 
 
 def process_message(db: Session, state: dict, user_message: str):

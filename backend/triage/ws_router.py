@@ -9,6 +9,7 @@ from databases.db import get_db
 from triage.logic import process_turn
 from triage.router import finalize_triage
 from triage.session import create_session, delete_session, get_session, save_session
+from triage.security import SessionAuthorizationError, verify_kiosk_secret
 from triage.stages import TriageStage
 from triage.voice import synthesize_speech, transcribe_audio
 
@@ -83,6 +84,11 @@ async def handle_patient_turn(websocket: WebSocket, db: Session, session_id: str
 
 @router.websocket("/ws/kiosk/{hospital_id}/{kiosk_id}")
 async def triage_ws(hospital_id: int, kiosk_id: int, websocket: WebSocket, db: Session = Depends(get_db)):
+    try:
+        verify_kiosk_secret(websocket.headers.get("x-kiosk-secret"))
+    except SessionAuthorizationError:
+        await websocket.close(code=1008, reason="Kiosk authorization failed")
+        return
     await websocket.accept()
 
     session_id = create_session(hospital_id=hospital_id, kiosk_id=kiosk_id)

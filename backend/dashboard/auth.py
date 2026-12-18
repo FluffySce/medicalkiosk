@@ -1,4 +1,3 @@
-import os
 import datetime
 
 import bcrypt
@@ -9,15 +8,18 @@ from sqlalchemy.orm import Session
 
 from databases.db import get_db
 from databases.models import Doctors
-
-JWT_SECRET = os.getenv("JWT_SECRET")
-if not JWT_SECRET:
-    raise RuntimeError("JWT_SECRET is not set in .env")
+from config import settings
 
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_HOURS = 8
 
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def _jwt_secret() -> str:
+    if not settings.jwt_secret:
+        raise RuntimeError("JWT_SECRET is not configured")
+    return settings.jwt_secret
 
 
 def hash_password(plain: str) -> str:
@@ -34,7 +36,7 @@ def verify_password(plain: str, hashed: str) -> bool:
 def create_access_token(doctor_id: int) -> str:
     expires = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=JWT_EXPIRY_HOURS)
     payload = {"sub": str(doctor_id), "exp": expires}
-    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return jwt.encode(payload, _jwt_secret(), algorithm=JWT_ALGORITHM)
 
 
 def get_current_doctor(
@@ -49,7 +51,7 @@ def get_current_doctor(
     if creds is None:
         raise unauthorized
     try:
-        payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(creds.credentials, _jwt_secret(), algorithms=[JWT_ALGORITHM])
         doctor_id = int(payload["sub"])
     except (jwt.PyJWTError, KeyError, ValueError):
         raise unauthorized

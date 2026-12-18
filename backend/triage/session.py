@@ -5,6 +5,7 @@ import uuid
 from redis.exceptions import RedisError
 
 from databases.redis_client import redis_client
+from config import settings
 
 SESSION_TTL_SECONDS = 1800
 SESSION_KEY_PREFIX = "triage_session:"
@@ -49,7 +50,8 @@ def create_session(hospital_id: int | None = None, kiosk_id: int | None = None) 
         "ai_impression": None,
         "doctor_options": [],
         "selected_doctor_id": None,
-        "hospital_id": hospital_id,
+        "events": [],
+        "hospital_id": hospital_id if hospital_id is not None else settings.hospital_id,
         "kiosk_id": kiosk_id,
     }
     save_session(session_id, state)

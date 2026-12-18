@@ -1,7 +1,9 @@
+import os
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
+from sqlalchemy import text
 
 from databases.db import get_db
 from databases.models import Queue, Triage, Visits
@@ -15,16 +17,38 @@ from triage.schemas import (
     TriageStartResponse,
 )
 from triage.session import create_session, delete_session, get_session, save_session
+from triage.security import SessionAuthorizationError, create_session_token, verify_kiosk_secret, verify_session_token
 from triage.stages import TriageStage
 
 router = APIRouter(prefix="/triage", tags=["triage"])
 
 
+def _next_queue_token(db: Session, hospital_id: int) -> int:
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": hospital_id})
+    last_token = (
+        db.query(Queue)
+        .filter(Queue.status == "waiting", Queue.hospital_id == hospital_id)
+        .order_by(Queue.token_number.desc())
+        .with_for_update()
+        .first()
+    )
+    return (last_token.token_number + 1) if last_token else 1
+
+
 @router.post("/start", response_model=TriageStartResponse)
-def start_triage():
+def start_triage(x_kiosk_secret: str | None = Header(default=None)):
+    try:
+        verify_kiosk_secret(x_kiosk_secret)
+    except SessionAuthorizationError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
     session_id = create_session()
+    session_token = None
+    if os.getenv("SESSION_SECRET"):
+        session_token = create_session_token(session_id, None, None)
     return TriageStartResponse(
         session_id=session_id,
+        session_token=session_token,
         reply="Hi, I'm here to help. What's bothering you today?",
         stage=TriageStage.GREETING.value,
     )
@@ -35,6 +59,11 @@ def send_message(payload: TriageMessageRequest, db: Session = Depends(get_db)):
     state = get_session(payload.session_id)
     if state is None:
         raise HTTPException(status_code=404, detail="Session expired or not found. Call /triage/start again.")
+    if os.getenv("SESSION_SECRET"):
+        try:
+            verify_session_token(payload.session_token or "", payload.session_id, state.get("hospital_id"), state.get("kiosk_id"))
+        except SessionAuthorizationError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     state["messages"].append({"role": "patient", "text": payload.message})
     reply, doctor_options = process_message(db, state, payload.message)
@@ -52,9 +81,12 @@ def finalize_triage(db: Session, session_id: str, state: dict) -> TriageEndRespo
     if not state.get("patient_id"):
         raise HTTPException(status_code=400, detail="Patient details are incomplete. Please continue the intake.")
 
-    doctor = get_doctor_by_id(db, state["selected_doctor_id"])
+    hospital_id = state.get("hospital_id") or 1
+    doctor = get_doctor_by_id(db, state["selected_doctor_id"], hospital_id=hospital_id)
     if doctor is None:
         raise HTTPException(status_code=400, detail="Selected doctor was not found. Please choose again.")
+    if doctor.department != state.get("department"):
+        raise HTTPException(status_code=400, detail="Selected doctor is not valid for this department.")
 
     symptom_summary = ", ".join(f"{key}: {value}" for key, value in state["symptom_data"].items() if value)
     state["ai_impression"] = build_triage_impression(state["symptom_data"])
@@ -67,7 +99,7 @@ def finalize_triage(db: Session, session_id: str, state: dict) -> TriageEndRespo
         icd_code=state.get("icd_code"),
         ai_impression=state.get("ai_impression"),
         status="waiting",
-        hospital_id=state.get("hospital_id") or 1,
+        hospital_id=hospital_id,
         kiosk_id=state.get("kiosk_id"),
         slip_id=secrets.token_urlsafe(16),
     )
@@ -75,14 +107,7 @@ def finalize_triage(db: Session, session_id: str, state: dict) -> TriageEndRespo
     db.commit()
     db.refresh(visit)
 
-    hospital_id = state.get("hospital_id") or 1
-    last_token = (
-        db.query(Queue)
-        .filter(Queue.status == "waiting", Queue.hospital_id == hospital_id)
-        .order_by(Queue.token_number.desc())
-        .first()
-    )
-    next_token = (last_token.token_number + 1) if last_token else 1
+    next_token = _next_queue_token(db, hospital_id)
 
     db.add(
         Queue(
@@ -111,5 +136,10 @@ def end_triage(payload: TriageEndRequest, db: Session = Depends(get_db)):
     state = get_session(payload.session_id)
     if state is None:
         raise HTTPException(status_code=404, detail="Session expired or not found.")
+    if os.getenv("SESSION_SECRET"):
+        try:
+            verify_session_token(payload.session_token or "", payload.session_id, state.get("hospital_id"), state.get("kiosk_id"))
+        except SessionAuthorizationError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     return finalize_triage(db, payload.session_id, state)
